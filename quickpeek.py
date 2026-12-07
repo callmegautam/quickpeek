@@ -9,6 +9,10 @@ import tarfile
 import zipfile
 from datetime import datetime
 
+# Keep Qt's FFmpeg backend off CUDA: an idle CUDA context keeps nvidia_uvm busy and its suspend path crashes the kernel on lid close.
+os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "vaapi")
+os.environ.setdefault("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES", "vaapi")
+
 import gi
 
 gi.require_version("Atspi", "2.0")
