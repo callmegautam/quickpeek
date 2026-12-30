@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=QuickPeek
+Comment=Quick preview for the file selected in Dolphin
+Exec=quickpeek
+Icon=document-preview
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

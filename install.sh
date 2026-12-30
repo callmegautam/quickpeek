@@ -33,19 +33,10 @@ install -Dm755 "$here/quickpeek.py" "$bin"
 mkdir -p "$apps" "$autostart"
 
 desktop_entry() {
-    cat <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=QuickPeek
-Comment=Quick preview for the file selected in Dolphin
-Exec=$bin
-Icon=document-preview
-Terminal=false
-NoDisplay=true
-DESKTOP
+    sed "s|^Exec=.*|Exec=$bin|" "$here/quickpeek.desktop"
 }
-desktop_entry > "$apps/quickpeek.desktop"
-{ desktop_entry; echo "X-KDE-autostart-phase=2"; } > "$autostart/quickpeek.desktop"
+desktop_entry | grep -v '^X-KDE-autostart-phase=' > "$apps/quickpeek.desktop"
+desktop_entry > "$autostart/quickpeek.desktop"
 
 stop_daemon
 sleep 0.3
