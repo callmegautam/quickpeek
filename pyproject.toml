@@ -1,6 +1,6 @@
 [project]
 name = "quickpeek"
-version = "0.1.0"
+version = "0.2.0"
 description = "Quick Look style previews for the file selected in Dolphin on KDE Plasma"
 readme = "README.md"
 license = "MIT"

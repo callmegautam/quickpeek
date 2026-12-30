@@ -41,7 +41,7 @@ When you are done, `./install.sh` puts your version in place and restarts it.
 
 - Check the installer with `shellcheck install.sh`.
 - Add comments only where the reason behind the code is not obvious, such as a Wayland or KDE workaround.
-- Keep it dependency light: Qt (PySide6), PyGObject and the standard library.
+- Keep it dependency light: Qt (PySide6), PyGObject and the standard library. Anything else stays optional.
 
 CI runs the same checks on every push and pull request.
 
@@ -56,7 +56,8 @@ CI runs the same checks on every push and pull request.
 
 Some things that would be nice to have:
 
-- Syntax highlighting for code
-- Previews for more formats (office documents, epub, fonts)
-- Support for non-English Dolphin UIs
-- Packaging (RPM, AUR, Flatpak)
+- Packaging for AUR and Flatpak
+
+## Releasing
+
+Bump the version in `quickpeek.py`, `pyproject.toml` and `quickpeek.spec`, add a `%changelog` entry, then push a `vX.Y.Z` tag.

@@ -4,10 +4,18 @@
 import argparse
 import html
 import os
+import posixpath
+import re
+import shutil
+import signal
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from datetime import datetime
+from urllib.parse import unquote
+from xml.etree import ElementTree
 
 # Keep Qt FFmpeg off CUDA: an open CUDA context makes nvidia_uvm crash the kernel on suspend.
 os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "vaapi")
@@ -17,8 +25,25 @@ import gi
 
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gio, GLib  # noqa: E402
-from PySide6.QtCore import QFileInfo, QKeyCombination, QMimeDatabase, QSize, Qt, QTimer, QUrl  # noqa: E402
-from PySide6.QtGui import QFontDatabase, QIcon, QImageReader, QKeySequence, QMovie, QPixmap, QShortcut  # noqa: E402
+from PySide6.QtCore import QFileInfo, QKeyCombination, QMimeDatabase, QPointF, QSize, Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QColor,
+    QFontDatabase,
+    QGlyphRun,
+    QIcon,
+    QImage,
+    QImageReader,
+    QKeySequence,
+    QMovie,
+    QPainter,
+    QPalette,
+    QPixmap,
+    QRawFont,
+    QShortcut,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer  # noqa: E402
 from PySide6.QtMultimediaWidgets import QVideoWidget  # noqa: E402
 from PySide6.QtPdf import QPdfDocument  # noqa: E402
@@ -35,7 +60,13 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
-__version__ = "0.1.0"
+try:
+    from pygments import lexers, styles
+    from pygments.util import ClassNotFound
+except ImportError:
+    lexers = None
+
+__version__ = "0.2.0"
 
 APP_ID = "quickpeek"
 BUS_NAME = "dev.quickpeek.Daemon"
@@ -83,6 +114,25 @@ EXTRA_TEXT_MIMES = {
     "application/sql",
 }
 
+HIGHLIGHT_LIMIT = 32 * 1024  # characters; coloring more delays the window noticeably
+
+OFFICE_MIME_PREFIXES = ("application/vnd.oasis.opendocument.", "application/vnd.openxmlformats-officedocument.")
+OFFICE_MIMES = {
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/rtf",
+}
+OFFICE_TIMEOUT_MS = 60_000
+
+FONT_MIMES = {"application/x-font-ttf", "application/x-font-otf", "application/font-woff"}
+FONT_SAMPLE_WIDTH = 900
+
+EPUB_IMAGE_WIDTH = 760
+EPUB_IMAGE_BUDGET = 32 * 1024 * 1024
+OPF_NS = "{http://www.idpf.org/2007/opf}"
+CONTAINER_NS = "{urn:oasis:names:tc:opendocument:xmlns:container}"
+
 MIME_DB = QMimeDatabase()
 
 
@@ -117,6 +167,212 @@ def dbus_call(bus, dest, path, iface, method, sig=None, args=None, timeout=-1):
     return bus.call_sync(dest, path, iface, method, params, None, Gio.DBusCallFlags.NONE, timeout, None)
 
 
+def find_lexer(path, text):
+    try:
+        return lexers.get_lexer_for_filename(path, text, stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        if not text.startswith("#!"):
+            return None
+    try:
+        return lexers.guess_lexer(text, stripnl=False, ensurenl=False)
+    except ClassNotFound:
+        return None
+
+
+def highlight(editor, path, text):
+    """Colors the start of the code already in the editor. Does nothing without Pygments or a matching lexer."""
+    if lexers is None:
+        return
+    text = text[:HIGHLIGHT_LIMIT]
+    lexer = find_lexer(path, text)
+    if lexer is None:
+        return
+    is_dark = editor.palette().color(QPalette.Base).lightness() < 128
+    style = styles.get_style_by_name("github-dark" if is_dark else "default")
+    formats = {}
+    cursor = QTextCursor(editor.document())
+    cursor.beginEditBlock()
+    position = 0
+    for token, value in lexer.get_tokens(text):
+        # QTextDocument counts UTF-16 units, so emoji and other astral characters take two.
+        end = position + len(value.encode("utf-16-le")) // 2
+        if token not in formats:
+            color = style.style_for_token(token)["color"]
+            formats[token] = None
+            if color:
+                formats[token] = QTextCharFormat()
+                formats[token].setForeground(QColor(f"#{color}"))
+        if formats[token] is not None:
+            cursor.setPosition(position)
+            cursor.setPosition(end, QTextCursor.KeepAnchor)
+            cursor.setCharFormat(formats[token])
+        position = end
+    cursor.endEditBlock()
+
+
+def read_zip_member(archive, name, limit):
+    """Returns the member's bytes, or None when it is missing or larger than limit."""
+    try:
+        if archive.getinfo(name).file_size > limit:
+            return None
+        return archive.read(name)
+    except KeyError:
+        return None
+
+
+def read_epub(path):
+    """Returns (html, {name: image_bytes}) for the start of the book, or None if it cannot be parsed."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            container = ElementTree.fromstring(read_zip_member(archive, "META-INF/container.xml", TEXT_LIMIT))
+            opf_path = container.find(f".//{CONTAINER_NS}rootfile").get("full-path")
+            opf = ElementTree.fromstring(read_zip_member(archive, opf_path, TEXT_LIMIT))
+            manifest = {item.get("id"): item.get("href") for item in opf.iter(f"{OPF_NS}item")}
+            chapters, images = [], {}
+            text_left, image_left = TEXT_LIMIT, EPUB_IMAGE_BUDGET
+            for itemref in opf.iter(f"{OPF_NS}itemref"):
+                href = manifest.get(itemref.get("idref"))
+                if not href:
+                    continue
+                name = posixpath.normpath(posixpath.join(posixpath.dirname(opf_path), unquote(href)))
+                data = read_zip_member(archive, name, text_left)
+                if data is None:
+                    break
+                text_left -= len(data)
+                body = data.decode("utf-8", errors="replace")
+                match = re.search(r"<body[^>]*>(.*)</body>", body, re.DOTALL | re.IGNORECASE)
+                body = match[1] if match else body
+                body = re.sub(r"<(script|style)\b.*?</\1>", "", body, flags=re.DOTALL | re.IGNORECASE)
+                # SVG wrappers are how most books embed their cover, and QTextDocument cannot render them.
+                body = re.sub(r'<image\b[^>]*?href=(["\'])(.*?)\1[^>]*?>', r'<img src="\2"/>', body)
+
+                def resolve(src, chapter=name):
+                    nonlocal image_left
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(chapter), unquote(src[2])))
+                    if target not in images:
+                        image = read_zip_member(archive, target, image_left)
+                        if image is not None:
+                            images[target] = image
+                            image_left -= len(image)
+                    return f"{src[1]}{html.escape(target)}{src[1]}"
+
+                chapters.append(re.sub(r'(?<=\ssrc=)(["\'])(.*?)\1', resolve, body))
+    except (OSError, zipfile.BadZipFile, ElementTree.ParseError, AttributeError, TypeError, RuntimeError):
+        return None
+    return ("<hr>".join(chapters), images) if chapters else None
+
+
+def render_font_sample(path, color):
+    """Draws a specimen straight from the font file, or returns None if it cannot be loaded."""
+    title = QRawFont(path, 34)
+    if not title.isValid():
+        return None
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    lines = [(34, f"{title.familyName()} {title.styleName()}"), (30, alphabet), (30, alphabet.lower())]
+    lines.append((30, "0123456789 .,:;!?()[]{}&@#%"))
+    lines += [(size, "The quick brown fox jumps over the lazy dog") for size in (14, 18, 24, 36)]
+    margin = 32
+    pixmap = QPixmap(FONT_SAMPLE_WIDTH, margin * 2 + sum(int(size * 1.7) for size, _ in lines))
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setPen(color)
+    y = margin
+    for size, line in lines:
+        font = QRawFont(path, size)
+        glyphs = font.glyphIndexesForString(line)
+        positions, x = [], 0.0
+        for advance in font.advancesForGlyphIndexes(glyphs):
+            positions.append(QPointF(x, 0))
+            x += advance.x()
+        run = QGlyphRun()
+        run.setRawFont(font)
+        run.setGlyphIndexes(glyphs)
+        run.setPositions(positions)
+        y += int(size * 1.7)
+        painter.drawGlyphRun(QPointF(margin, y - size * 0.5), run)
+    painter.end()
+    return pixmap
+
+
+class OfficeConverter:
+    """Turns an office document into a PDF with headless LibreOffice, without blocking the window."""
+
+    def __init__(self):
+        self.command = shutil.which("soffice")
+        self.process = None
+        self.output = None
+        self.timer = QTimer(interval=100)
+        self.timer.timeout.connect(self._poll)
+
+    def start(self, path, done):
+        self.cancel()
+        self.output = tempfile.TemporaryDirectory(prefix=f"{APP_ID}-")
+        self.pdf = os.path.join(self.output.name, f"{os.path.splitext(os.path.basename(path))[0]}.pdf")
+        # A private profile keeps a LibreOffice the user already has open from swallowing the request.
+        profile = QUrl.fromLocalFile(os.path.join(GLib.get_user_runtime_dir(), f"{APP_ID}-office")).toString()
+        self.done = done
+        self.remaining_ms = OFFICE_TIMEOUT_MS
+        self.process = subprocess.Popen(
+            [
+                self.command,
+                f"-env:UserInstallation={profile}",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                self.output.name,
+                path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.timer.start()
+
+    def _poll(self):
+        self.remaining_ms -= self.timer.interval()
+        if self.process.poll() is None and self.remaining_ms > 0:
+            return
+        self.timer.stop()
+        self._kill()
+        self.done(self.pdf if os.path.exists(self.pdf) else None)
+
+    def _kill(self):
+        # soffice is a launcher script, so the whole process group has to go.
+        if self.process is not None and self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait()
+        self.process = None
+
+    def cancel(self):
+        self.timer.stop()
+        self._kill()
+        if self.output is not None:
+            self.output.cleanup()
+            self.output = None
+
+
+class BookView(QTextBrowser):
+    def __init__(self):
+        super().__init__()
+        self.setOpenLinks(False)
+
+    def loadResource(self, _kind, _url):
+        # Only images added from the book itself are shown, never files it points to on disk.
+        return None
+
+    def load(self, body, images):
+        document = self.document()
+        for name, data in images.items():
+            image = QImage.fromData(data)
+            if image.isNull():
+                continue
+            if image.width() > EPUB_IMAGE_WIDTH:
+                image = image.scaledToWidth(EPUB_IMAGE_WIDTH, Qt.SmoothTransformation)
+            document.addResource(QTextDocument.ImageResource, QUrl(name), image)
+        self.setHtml(body)
+
+
 class DolphinReader:
     """Reads the selected files of the focused Dolphin window over AT-SPI."""
 
@@ -140,8 +396,8 @@ class DolphinReader:
 
     def _find_views(self, acc, depth=0):
         role = acc.get_role()
-        # Dolphin describes each file view as "... in location file:///path".
-        if role == Atspi.Role.LIST and " location " in f" {acc.get_description() or ''}":
+        # Dolphin describes each file view with its folder URL, inside a sentence in the UI language.
+        if role == Atspi.Role.LIST and "file://" in (acc.get_description() or ""):
             yield acc
             return
         if role in self.PRUNED_ROLES or depth > 16:
@@ -161,10 +417,17 @@ class DolphinReader:
         return None
 
     @staticmethod
-    def _location(view):
-        desc = view.get_description() or ""
-        url = QUrl(desc.rsplit(" location ", 1)[-1].strip())
-        return url.toLocalFile() if url.isLocalFile() else None
+    def _location(description, names):
+        """Finds the folder in a translated description, where words may follow the URL."""
+        start = description.find("file://")
+        if start < 0:
+            return None
+        tail = description[start:]
+        for end in range(len(tail), len("file://"), -1):
+            directory = QUrl(tail[:end]).toLocalFile()
+            if os.path.isdir(directory) and all(os.path.exists(os.path.join(directory, n)) for n in names):
+                return directory
+        return None
 
     @staticmethod
     def _selected_names(view):
@@ -183,12 +446,12 @@ class DolphinReader:
                 return None
             candidates = []
             for view in self._find_views(frame):
-                directory = self._location(view)
-                if not directory:
-                    continue
                 # Views in background tabs report a selection but yield no items, so they drop out here.
                 names = self._selected_names(view)
                 if not names:
+                    continue
+                directory = self._location(view.get_description() or "", names)
+                if not directory:
                     continue
                 focused = view.get_state_set().contains(Atspi.StateType.FOCUSED)
                 candidates.append((focused, view, directory, names))
@@ -316,6 +579,11 @@ class ImageView(QLabel):
         self._rescale()
         return image.size()
 
+    def show_pixmap(self, pixmap):
+        self.clear_media()
+        self._pixmap = pixmap
+        self._rescale()
+
     def _on_frame(self):
         self._pixmap = self._movie.currentPixmap()
         self._rescale()
@@ -426,8 +694,10 @@ class Previewer(QWidget):
         self.text.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.markdown = QTextBrowser()
         self.markdown.setOpenExternalLinks(True)
+        self.book = BookView()
+        self.office = OfficeConverter()
         self.info = InfoView()
-        for widget in (self.image, self.media, self.pdf, self.text, self.markdown, self.info):
+        for widget in (self.image, self.media, self.pdf, self.text, self.markdown, self.book, self.info):
             self.stack.addWidget(widget)
 
         self.footer = QLabel()
@@ -510,8 +780,11 @@ class Previewer(QWidget):
         self.media.stop()
         self.image.clear_media()
         self.pdf_doc.close()
+        self.office.cancel()
         self.text.clear()
+        self.text.setCurrentCharFormat(QTextCharFormat())
         self.markdown.clear()
+        self.book.document().clear()
 
     def _load(self, path, present=False):
         self._reset()
@@ -541,16 +814,31 @@ class Previewer(QWidget):
             if not is_video:
                 size = QSize(520, 360)
         elif mime_name == "application/pdf":
-            self.pdf_doc.load(path)
-            self.stack.setCurrentWidget(self.pdf)
-            extra = f"{self.pdf_doc.pageCount()} pages"
+            extra = self._show_pdf(path)
             size = QSize(820, int(screen.height() * 0.85))
+        elif self.office.command and (mime_name.startswith(OFFICE_MIME_PREFIXES) or mime_name in OFFICE_MIMES):
+            self.info.load(icon, "Converting...")
+            self.stack.setCurrentWidget(self.info)
+            self.office.start(path, lambda pdf: self._on_converted(pdf, info, mime, icon))
+            size = QSize(820, int(screen.height() * 0.85))
+        elif mime_name == "application/epub+zip" and (book := read_epub(path)) is not None:
+            self.book.load(*book)
+            self.stack.setCurrentWidget(self.book)
+            size = QSize(820, int(screen.height() * 0.85))
+        elif (mime_name.startswith("font/") or mime_name in FONT_MIMES) and (
+            sample := render_font_sample(path, self.palette().color(QPalette.WindowText))
+        ) is not None:
+            self.image.show_pixmap(sample)
+            self.stack.setCurrentWidget(self.image)
+            size = QSize(sample.width(), min(sample.height() + 40, int(screen.height() * 0.8)))
         elif mime_name in ("text/markdown", "text/x-markdown"):
             self.markdown.setMarkdown(self._read_text(path))
             self.stack.setCurrentWidget(self.markdown)
             size = QSize(820, int(screen.height() * 0.8))
         elif self._is_text(path, mime):
-            self.text.setPlainText(self._read_text(path))
+            content = self._read_text(path).replace("\r\n", "\n")
+            self.text.setPlainText(content)
+            highlight(self.text, path, content)
             self.stack.setCurrentWidget(self.text)
             size = QSize(900, int(screen.height() * 0.8))
         elif (listing := self._archive_listing(path, mime_name)) is not None:
@@ -576,6 +864,17 @@ class Previewer(QWidget):
             self.activateWindow()
             if self.activator is not None and QApplication.platformName() == "wayland":
                 self.activator.activate()
+
+    def _show_pdf(self, path):
+        self.pdf_doc.load(path)
+        self.stack.setCurrentWidget(self.pdf)
+        return f"{self.pdf_doc.pageCount()} pages"
+
+    def _on_converted(self, pdf, info, mime, icon):
+        if pdf is None:
+            self.info.load(icon, "Cannot convert this document. Press Enter to open it.")
+            return
+        self._update_footer(info, mime, self._show_pdf(pdf))
 
     def _update_footer(self, info, mime, extra):
         position = f"  ({self.index + 1}/{len(self.paths)})" if len(self.paths) > 1 else ""

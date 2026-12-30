@@ -15,7 +15,10 @@ Select a file in Dolphin, press `Ctrl+Space`, and it opens instantly in a lightw
   | Video, audio | Starts playing right away, with a seek bar |
   | PDF | Scrollable pages |
   | Markdown | Rendered |
-  | Text, code, config files | Monospace, first 512 KiB |
+  | Office documents (odt, docx, xlsx, pptx, ...) | Converted to pages with LibreOffice, if installed |
+  | Epub | The first chapters, with images |
+  | Fonts | Specimen rendered from the file |
+  | Text, code, config files | Monospace, first 512 KiB, highlighted with Pygments if installed |
   | Folders, zip, tar | Content listing |
   | Anything else | Icon, type, size, modified date |
 
@@ -41,10 +44,12 @@ Select a file in Dolphin, press `Ctrl+Space`, and it opens instantly in a lightw
 - PySide6 with QtMultimedia and QtPdf
 - PyGObject with the AT-SPI typelib
 
+Optional: Pygments for syntax highlighting, LibreOffice for office documents.
+
 On Fedora:
 
 ```sh
-sudo dnf install python3-pyside6 python3-gobject at-spi2-core
+sudo dnf install python3-pyside6 python3-gobject at-spi2-core python3-pygments
 ```
 
 Video and audio playback uses Qt Multimedia's FFmpeg backend, so it can only play what your system FFmpeg can decode. Fedora's default `ffmpeg-free` cannot decode most H.264 videos (for example, the ones phones and WhatsApp produce). To fix that, swap in the full FFmpeg from [RPM Fusion](https://rpmfusion.org/):
@@ -85,7 +90,7 @@ quickpeek --version
 Dolphin has no plugin API for reading the current selection, and it reserves plain `Space` for its own selection mode, so QuickPeek works from the outside:
 
 1. **Shortcut:** the daemon registers a global shortcut with `kglobalaccel` over D-Bus and listens for presses.
-2. **Selection:** it reads the focused Dolphin window's selection through the accessibility bus (AT-SPI). Dolphin describes each file view as "... in location file:///path", which gives the folder; the selected items give the file names. The daemon turns the accessibility bus on at startup.
+2. **Selection:** it reads the focused Dolphin window's selection through the accessibility bus (AT-SPI). Dolphin's description of each file view contains the folder URL, in any UI language; the selected items give the file names. The daemon turns the accessibility bus on at startup.
 3. **Preview:** a resident PySide6 window shows the file using Qt's image, multimedia, PDF and text widgets.
 4. **Focus:** on Wayland, focus stealing prevention would leave the preview unfocused, so a tiny KWin script activates the window.
 
@@ -95,7 +100,7 @@ The daemon also exposes `dev.quickpeek.Daemon` on the session bus with `Toggle()
 
 - The default key is `Ctrl+Space` rather than plain `Space`, because Dolphin cannot hand plain `Space` to an external tool. It also means Dolphin's own `Ctrl+Space` (toggle selection of the current item) is taken over.
 - Only local files are previewed; remote locations such as `sftp:/` or `smb:/` are skipped.
-- AT-SPI relies on Dolphin's English UI strings for the folder location, so other UI languages may not work yet.
+- Only the first 32 KiB of a source file is highlighted, to keep the window quick.
 
 ## Contributing
 
