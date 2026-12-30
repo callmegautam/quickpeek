@@ -46,7 +46,7 @@ Select a file in Dolphin, press `Ctrl+Space`, and it opens instantly in a lightw
 
 Optional: Pygments for syntax highlighting, LibreOffice for office documents.
 
-On Fedora:
+On Fedora, for an install from source (the COPR package pulls these in itself):
 
 ```sh
 sudo dnf install python3-pyside6 python3-gobject at-spi2-core python3-pygments
@@ -59,6 +59,17 @@ sudo dnf swap ffmpeg-free ffmpeg --allowerasing
 ```
 
 ## Install
+
+On Fedora, from COPR:
+
+```sh
+sudo dnf copr enable callmegautam/quickpeek
+sudo dnf install quickpeek
+```
+
+The daemon starts at your next login. To start it right away, run `setsid -f quickpeek`. If you installed from source before, run `./install.sh --uninstall` first, because `~/.local/bin` takes precedence.
+
+From source:
 
 ```sh
 git clone https://github.com/callmegautam/quickpeek.git
